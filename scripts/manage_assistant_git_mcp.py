@@ -92,6 +92,48 @@ def atomic_write(path, text):
             pending.unlink(missing_ok=True)
 
 
+# Characters that cannot be written into a dotenv line *bare*: whitespace,
+# quotes, '#' (starts an inline comment in some parsers) and backslash.
+_ENV_BARE_UNSAFE = re.compile(r"[\s\"'#\\]")
+
+
+def _env_line_pattern(name):
+    return r"(?m)^[ \t]*(?:export[ \t]+)?" + re.escape(name) + r"[ \t]*=.*(?:\n|$)"
+
+
+def raw_env_value(text, name):
+    """Return the value of ``name`` exactly as written, without quote stripping.
+
+    ``python-dotenv`` strips surrounding quotes, but a consumer that expands a
+    ``${VAR}`` placeholder verbatim (Hermes profile env → MCP Authorization
+    header) does not. Writing ``KEY="value"`` therefore produced
+    ``Authorization: Bearer "value"`` → 401 from the MCP server, while every
+    dotenv-based check still passed. This reader mirrors the strict consumer.
+    """
+    prefix = name + "="
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("export "):
+            stripped = stripped[len("export "):].lstrip()
+        if stripped.startswith(prefix):
+            return stripped[len(prefix):]
+    return None
+
+
+def drop_env_secret(text, name):
+    """Remove the ``name`` line (bare, quoted or ``export``-prefixed)."""
+    return re.sub(_env_line_pattern(name), "", text)
+
+
+def append_env_secret(text, name, key):
+    """Append ``name=key`` with the value written bare — never JSON-quoted."""
+    if not re.fullmatch(r"[!-~]{32,512}", key or "") or _ENV_BARE_UNSAFE.search(key):
+        raise ValueError("invalid_git_mcp_key")
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text + f"{name}={key}\n"
+
+
 def config_and_env(config_text, env_text, mode, key, service, ca_file=None, *, private=False):
     private = private or service == SERVICES["dailyinfo"]
     from dotenv import dotenv_values
@@ -121,8 +163,7 @@ def config_and_env(config_text, env_text, mode, key, service, ca_file=None, *, p
     updated_config, status = ensure(config_text, target, enabled=enabled)
     if not status.startswith(("written:", "unchanged:", "removed:")):
         raise ValueError("git_mcp_config_conflict")
-    pattern = rf"(?m)^[ \t]*(?:export[ \t]+)?{key_name}[ \t]*=.*(?:\n|$)"
-    updated_env = re.sub(pattern, "", env_text)
+    updated_env = drop_env_secret(env_text, key_name)
     before = dotenv_values(stream=io.StringIO(env_text), interpolate=False)
     after = dotenv_values(stream=io.StringIO(updated_env), interpolate=False)
     before.pop(key_name, None)
@@ -131,12 +172,15 @@ def config_and_env(config_text, env_text, mode, key, service, ca_file=None, *, p
     if enabled:
         if not re.fullmatch(r"[!-~]{32,512}", key):
             raise ValueError("invalid_git_mcp_key")
-        if updated_env and not updated_env.endswith("\n"):
-            updated_env += "\n"
-        updated_env += f"{key_name}={json.dumps(key)}\n"
+        updated_env = append_env_secret(updated_env, key_name, key)
     resolved = dotenv_values(stream=io.StringIO(updated_env))
     if resolved.get(key_name) != (key if enabled else None):
         raise ValueError("git_mcp_key_roundtrip_failed")
+    # dotenv strips quotes, so it cannot catch a quoted value. The strict reader
+    # mirrors the consumer that expands ${VAR} verbatim: fail loud rather than
+    # ship a credential that turns into `Bearer "…"` at the MCP server.
+    if enabled and raw_env_value(updated_env, key_name) != key:
+        raise ValueError("git_mcp_key_not_plain")
     if not enabled and key_name in resolved:
         raise ValueError("git_mcp_key_removal_failed")
     return updated_config, updated_env
