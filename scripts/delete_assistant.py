@@ -168,7 +168,9 @@ def delete_assistant(root: Path, assistant_id: str) -> None:
     root = root.resolve(strict=True)
     homes = _pool_homes(root, assistant_id)
     if not homes:
-        raise ValueError("assistant_profile_not_found")
+        # Nothing to delete: the profile is already gone. Idempotent on purpose —
+        # see the note further down (a retry must be able to clear the DB rows).
+        return
     if len(homes) > 1:
         raise ValueError("assistant_profile_ambiguous")
     home = homes[0]
@@ -186,7 +188,11 @@ def delete_assistant(root: Path, assistant_id: str) -> None:
         or safe_is_dir(pending)
         or container_has_profile(container, assistant_id)
     ):
-        raise ValueError("assistant_profile_not_found")
+        # Idempotent: nothing left on disk means the deletion already happened.
+        # Raising here turned "profile removed, DB row left behind" into a
+        # permanent 502 on every retry (2026-12-09), because the caller only
+        # clears the database records after this script exits 0.
+        return
 
     _park(container, assistant_id)
 

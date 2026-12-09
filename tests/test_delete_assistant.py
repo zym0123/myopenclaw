@@ -100,17 +100,20 @@ def test_a_stopped_pool_does_not_block_deletion(tmp_path, monkeypatch):
     assert names(home) == ["22222222"]
 
 
-def test_unknown_profile_is_rejected(tmp_path, monkeypatch):
+def test_already_deleted_profile_is_idempotent(tmp_path, monkeypatch):
+    """A profile already gone must be a success, not a permanent 502.
+
+    2026-12-09: an interrupted delete removed the profile but left the database
+    row, after which every retry failed with ``assistant_profile_not_found`` and
+    the caller never reached ``forget_assistant``.
+    """
     manager = load_manager(monkeypatch)
     make_pool(tmp_path)
     monkeypatch.setattr(manager, "docker", lambda *args, **kw: "")
+    monkeypatch.setattr(manager, "pool_containers", lambda: [])
 
-    try:
-        manager.delete_assistant(tmp_path, "99999999")
-    except ValueError as error:
-        assert str(error) == "assistant_profile_not_found"
-    else:
-        raise AssertionError("expected ValueError")
+    manager.delete_assistant(tmp_path, "99999999")  # must not raise
+    assert names(tmp_path / "owner1") == ["11111111"]
 
 
 def test_invalid_id_is_rejected(tmp_path, monkeypatch):
