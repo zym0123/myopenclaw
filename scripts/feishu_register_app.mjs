@@ -576,8 +576,8 @@ function applyCredential(request) {
       input: JSON.stringify({
         ...request.credential,
         ...(request.model ? { model: request.model } : {}),
-        ...(request.challengeMessageId
-          ? { challenge_message_id: request.challengeMessageId }
+        ...(Array.isArray(request.challengeMessageIds) && request.challengeMessageIds.length
+          ? { challenge_message_ids: request.challengeMessageIds }
           : {}),
       }),
       timeout: request.timeout,
@@ -844,10 +844,11 @@ async function managedScan({ isolated = false } = {}) {
         open_id: scanner.open_id, tenant_brand: "feishu",
       },
       model: job.model,
-      // The proof message must be marked as already seen *before* the gateway
-      // starts: Feishu retries an event the verification listener closed on, and
-      // without this the freshly created assistant answers the code as chat.
-      challengeMessageId: verified.message_id,
+      // Every message the proof listener saw is seeded into the profile's
+      // Feishu dedup store before the gateway starts: Feishu replays those
+      // events, and without this the new assistant answers the verification
+      // code as chat (verified 2026-12-09).
+      challengeMessageIds: verified.message_ids,
     });
     if (!record.created || launchRemaining() <= 0) throw new Error("launch_rejected");
     // 池：一个 owner 一个容器，profile 名就是助手 id（creation_id 前 8 位）

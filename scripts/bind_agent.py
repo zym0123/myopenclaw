@@ -26,7 +26,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, Sequence
 
 import yaml
 
@@ -135,16 +135,26 @@ SEEN_MESSAGE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{8,128}")
 
 
 def _seed_seen_message_id(profile_dir: Path, message_id: str | None) -> None:
-    """Mark the ownership-proof message as already handled by the assistant.
+    """Mark one ownership-proof message as already handled by the assistant.
 
-    The proof is sent to the brand-new bot while the verification listener holds
-    the app's event stream. When the listener closes, Feishu may retry that event
-    and the (now running) gateway receives it as a normal chat message — the
-    assistant then answers the verification code. Hermes' Feishu adapter skips
-    message ids present in ``feishu_seen_message_ids.json`` (24h TTL), so seeding
-    the id before the gateway starts makes the retry a no-op.
+    The proof (and anything else the user sent while the verification listener
+    held the app's event stream) is replayed by Feishu once the listener closes.
+    When the gateway then receives it, the new assistant answers it as chat — it
+    even ran a shell command on the verification code. Hermes' Feishu adapter
+    skips ids present in ``feishu_seen_message_ids.json`` (24h TTL), so seeding
+    them before the gateway starts makes the replay a no-op.
     """
-    if not isinstance(message_id, str) or not SEEN_MESSAGE_ID_PATTERN.fullmatch(message_id):
+    _seed_seen_message_ids(profile_dir, [message_id])
+
+
+def _seed_seen_message_ids(profile_dir: Path, message_ids) -> None:
+    """Merge ``message_ids`` into the profile's Feishu dedup store (idempotent)."""
+    wanted = []
+    for message_id in message_ids or ():
+        if isinstance(message_id, str) and SEEN_MESSAGE_ID_PATTERN.fullmatch(message_id):
+            if message_id not in wanted:
+                wanted.append(message_id)
+    if not wanted:
         return
     path = profile_dir / "feishu_seen_message_ids.json"
     payload: dict = {"message_ids": {}}
@@ -154,7 +164,9 @@ def _seed_seen_message_id(profile_dir: Path, message_id: str | None) -> None:
             payload = {"message_ids": dict(existing["message_ids"])}
     except (OSError, ValueError):
         pass
-    payload["message_ids"][message_id] = time.time()
+    now = time.time()
+    for message_id in wanted:
+        payload["message_ids"][message_id] = now
     _write_json_atomic(path, payload)
 
 
@@ -348,7 +360,7 @@ def materialize_profile(
     create_home: bool = False,
     owner_id: str | None = None,
     model: Mapping[str, str] | None = None,
-    challenge_message_id: str | None = None,
+    challenge_message_ids: Sequence[str] | None = None,
 ) -> dict[str, object]:
     """Add one assistant as a profile of a shared (pool) home — layout C.
 
@@ -432,7 +444,7 @@ def materialize_profile(
             )
             # Written before the gateway starts, so a retried proof event is
             # dropped instead of answered (see _seed_seen_message_id).
-            _seed_seen_message_id(staging, challenge_message_id)
+            _seed_seen_message_ids(staging, challenge_message_ids)
             staging.rename(profile)
         except Exception:
             if staging.exists():
@@ -743,7 +755,11 @@ def main(argv: list[str] | None = None) -> int:
                 create_home=args.create_pool_home,
                 owner_id=args.owner_id,
                 model=payload.get("model") if isinstance(payload.get("model"), dict) else None,
-                challenge_message_id=payload.get("challenge_message_id") or None,
+                challenge_message_ids=(
+                    payload.get("challenge_message_ids")
+                    if isinstance(payload.get("challenge_message_ids"), list)
+                    else None
+                ),
             )
             json.dump(record, sys.stdout)
             sys.stdout.write("\n")

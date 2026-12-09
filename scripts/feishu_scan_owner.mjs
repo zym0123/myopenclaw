@@ -19,6 +19,23 @@ const COUNTED_REASONS = new Set(["wrong_code", "not_text", "invalid_content"]);
  * @returns {string} ``matched`` when the event is the proof; otherwise a stable
  *   reason code so the caller can both count it and explain it.
  */
+/**
+ * Message id of an inbound event, or null.
+ *
+ * The SDK hands the handler a *flattened* object (`{event_type, message,
+ * sender, ...}`); some versions nest it under `event`. Both shapes are read —
+ * the first implementation only knew the nested one, so every seed was silently
+ * missing and the new assistant answered the verification code.
+ *
+ * @param {object} event Event payload as delivered to the handler.
+ * @returns {string|null}
+ */
+export function eventMessageId(event) {
+  const messageId = event?.message?.message_id ?? event?.event?.message?.message_id;
+  return typeof messageId === "string" && messageId ? messageId : null;
+}
+
+
 export function classifyScanOwner(event, expected) {
   const sender = event?.sender;
   const message = event?.message;
@@ -78,8 +95,9 @@ export function countsAsAttempt(reason) {
  * @param {{maxAttempts?: number, onMismatch?: Function}} [options]
  *   ``onMismatch`` receives ``{reason, counted, attempts, remaining}`` for every
  *   non-matching event that belongs to this bot.
- * @returns {Promise<{ok: boolean, reason: string, message_id?: string}>}
- *   ``matched`` (with the proof message id), ``timeout`` or ``attempts_exceeded``.
+ * @returns {Promise<{ok: boolean, reason: string, message_ids?: string[]}>}
+ *   ``matched`` (with every proof-window message id), ``timeout`` or
+ *   ``attempts_exceeded``.
  */
 export async function waitForScanOwner(sdk, credential, expected, timeoutMs, options = {}) {
   const maxAttempts = options.maxAttempts ?? MAX_PROOF_ATTEMPTS;
@@ -93,6 +111,18 @@ export async function waitForScanOwner(sdk, credential, expected, timeoutMs, opt
   let timer;
   let attempts = 0;
   let settled = false;
+  // Every message this bot received while the listener held the event stream.
+  // Feishu retries those events once the gateway takes over, and the brand-new
+  // assistant would answer them as chat (it even ran a shell command on the
+  // verification code). The caller seeds these ids into the profile's dedup
+  // store so the retries are dropped instead of answered.
+  const seenMessageIds = [];
+  const remember = (event) => {
+    const messageId = eventMessageId(event);
+    if (messageId && !seenMessageIds.includes(messageId)) {
+      seenMessageIds.push(messageId);
+    }
+  };
   try {
     return await new Promise((resolve) => {
       const settle = (outcome) => {
@@ -110,16 +140,10 @@ export async function waitForScanOwner(sdk, credential, expected, timeoutMs, opt
             ...expected,
             appId: credential.client_id,
           });
+          // Only events aimed at this bot will be replayed to this profile.
+          if (reason !== "other_app" && reason !== "not_message") remember(event);
           if (reason === "matched") {
-            // The proof message id lets the caller pre-seed the profile's dedup
-            // store, so a Feishu event *retry* after the gateway comes up is
-            // dropped instead of being answered by the assistant.
-            const messageId = event?.event?.message?.message_id;
-            settle(
-              typeof messageId === "string" && messageId
-                ? { ok: true, reason, message_id: messageId }
-                : { ok: true, reason },
-            );
+            settle({ ok: true, reason, message_ids: [...seenMessageIds] });
             return;
           }
           // Only events aimed at this bot describe the owner's own attempts.
