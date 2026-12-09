@@ -22,6 +22,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -128,6 +129,33 @@ def _write_json_atomic(path: Path, payload: dict) -> None:
     temporary = path.with_name(f"{path.name}.tmp")
     temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     os.replace(temporary, path)
+
+
+SEEN_MESSAGE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{8,128}")
+
+
+def _seed_seen_message_id(profile_dir: Path, message_id: str | None) -> None:
+    """Mark the ownership-proof message as already handled by the assistant.
+
+    The proof is sent to the brand-new bot while the verification listener holds
+    the app's event stream. When the listener closes, Feishu may retry that event
+    and the (now running) gateway receives it as a normal chat message — the
+    assistant then answers the verification code. Hermes' Feishu adapter skips
+    message ids present in ``feishu_seen_message_ids.json`` (24h TTL), so seeding
+    the id before the gateway starts makes the retry a no-op.
+    """
+    if not isinstance(message_id, str) or not SEEN_MESSAGE_ID_PATTERN.fullmatch(message_id):
+        return
+    path = profile_dir / "feishu_seen_message_ids.json"
+    payload: dict = {"message_ids": {}}
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8-sig"))
+        if isinstance(existing, dict) and isinstance(existing.get("message_ids"), dict):
+            payload = {"message_ids": dict(existing["message_ids"])}
+    except (OSError, ValueError):
+        pass
+    payload["message_ids"][message_id] = time.time()
+    _write_json_atomic(path, payload)
 
 
 VOICE_DIR = REPO_ROOT / "docker" / "hermes" / "voice"
@@ -320,6 +348,7 @@ def materialize_profile(
     create_home: bool = False,
     owner_id: str | None = None,
     model: Mapping[str, str] | None = None,
+    challenge_message_id: str | None = None,
 ) -> dict[str, object]:
     """Add one assistant as a profile of a shared (pool) home — layout C.
 
@@ -401,6 +430,9 @@ def materialize_profile(
                 # root slot; gateway_state says "last known runtime state".
                 {"desired_state": "running", "gateway_state": "running"},
             )
+            # Written before the gateway starts, so a retried proof event is
+            # dropped instead of answered (see _seed_seen_message_id).
+            _seed_seen_message_id(staging, challenge_message_id)
             staging.rename(profile)
         except Exception:
             if staging.exists():
@@ -711,6 +743,7 @@ def main(argv: list[str] | None = None) -> int:
                 create_home=args.create_pool_home,
                 owner_id=args.owner_id,
                 model=payload.get("model") if isinstance(payload.get("model"), dict) else None,
+                challenge_message_id=payload.get("challenge_message_id") or None,
             )
             json.dump(record, sys.stdout)
             sys.stdout.write("\n")

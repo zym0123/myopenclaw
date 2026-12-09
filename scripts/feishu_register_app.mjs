@@ -573,9 +573,13 @@ function applyCredential(request) {
       "--create-pool-home",
     ],
     {
-      input: JSON.stringify(
-        request.model ? { ...request.credential, model: request.model } : request.credential,
-      ),
+      input: JSON.stringify({
+        ...request.credential,
+        ...(request.model ? { model: request.model } : {}),
+        ...(request.challengeMessageId
+          ? { challenge_message_id: request.challengeMessageId }
+          : {}),
+      }),
       timeout: request.timeout,
       ...(request.guardFd ? { stdio: ["pipe", "pipe", "pipe", request.guardFd] } : {}),
     },
@@ -840,6 +844,10 @@ async function managedScan({ isolated = false } = {}) {
         open_id: scanner.open_id, tenant_brand: "feishu",
       },
       model: job.model,
+      // The proof message must be marked as already seen *before* the gateway
+      // starts: Feishu retries an event the verification listener closed on, and
+      // without this the freshly created assistant answers the code as chat.
+      challengeMessageId: verified.message_id,
     });
     if (!record.created || launchRemaining() <= 0) throw new Error("launch_rejected");
     // 池：一个 owner 一个容器，profile 名就是助手 id（creation_id 前 8 位）

@@ -104,4 +104,4 @@ def test_node_script_forwards_the_model_payload():
     """console 把 model 放进 job JSON，node 必须转交给 binder 的 stdin。"""
     source = (REPO_ROOT / "scripts" / "feishu_register_app.mjs").read_text(encoding="utf-8")
     assert "model: job.model" in source
-    assert "{ ...request.credential, model: request.model }" in source
+    assert "request.model ? { model: request.model } : {}" in source

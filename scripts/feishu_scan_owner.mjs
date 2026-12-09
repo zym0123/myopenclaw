@@ -78,8 +78,8 @@ export function countsAsAttempt(reason) {
  * @param {{maxAttempts?: number, onMismatch?: Function}} [options]
  *   ``onMismatch`` receives ``{reason, counted, attempts, remaining}`` for every
  *   non-matching event that belongs to this bot.
- * @returns {Promise<{ok: boolean, reason: string}>} ``matched``, ``timeout`` or
- *   ``attempts_exceeded``.
+ * @returns {Promise<{ok: boolean, reason: string, message_id?: string}>}
+ *   ``matched`` (with the proof message id), ``timeout`` or ``attempts_exceeded``.
  */
 export async function waitForScanOwner(sdk, credential, expected, timeoutMs, options = {}) {
   const maxAttempts = options.maxAttempts ?? MAX_PROOF_ATTEMPTS;
@@ -111,7 +111,15 @@ export async function waitForScanOwner(sdk, credential, expected, timeoutMs, opt
             appId: credential.client_id,
           });
           if (reason === "matched") {
-            settle({ ok: true, reason });
+            // The proof message id lets the caller pre-seed the profile's dedup
+            // store, so a Feishu event *retry* after the gateway comes up is
+            // dropped instead of being answered by the assistant.
+            const messageId = event?.event?.message?.message_id;
+            settle(
+              typeof messageId === "string" && messageId
+                ? { ok: true, reason, message_id: messageId }
+                : { ok: true, reason },
+            );
             return;
           }
           // Only events aimed at this bot describe the owner's own attempts.
