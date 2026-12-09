@@ -13,9 +13,13 @@ Flow (all inside the pool container, so host permissions never block us):
 3. optionally upsert the provider's key into ``.env`` (bare value, see the
    MCP-key incident of 2026-12-08)
 4. back up both files inside the profile as ``<file>.bak-model-<ts>``
-5. write atomically (tmp + rename), then ``rescan_gateway_profiles``
-6. wait until the profile is served again; optional real LLM smoke call
-7. on any failure after the write: restore the backups and rescan again
+5. write atomically (tmp + rename)
+6. **hot-reload that one profile**: ``unserve-profile`` + ``serve-profile`` on the
+   multiplexer's control socket (``rescan_gateway_profiles`` is a no-op for an
+   existing profile — it only hot-serves newly created ones)
+7. wait until it is served again and its platform reconnected
+8. optionally prove Hermes parses the new block (``load_config`` in the container)
+9. on any failure after the write: restore the backups and reload again
 
 Usage::
 
@@ -177,11 +181,13 @@ base = pathlib.Path(payload["profile_dir"])
 suffix = payload["suffix"]
 for name, text in (("config.yaml", payload["config"]), (".env", payload["env"])):
     path = base / name
+    # 保持既有权限（池内 profile 通常是 0660；硬编码 0600/0644 会与创建流程不一致）
+    mode = path.stat().st_mode & 0o777 if path.exists() else (0o600 if name == ".env" else 0o644)
     if payload.get("backup"):
         (base / (name + suffix)).write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
     tmp = base / (name + ".swap-tmp")
     tmp.write_text(text, encoding="utf-8")
-    os.chmod(tmp, 0o600 if name == ".env" else 0o644)
+    os.chmod(tmp, mode)
     os.replace(tmp, path)
 print("written")
 """
@@ -193,6 +199,29 @@ out = {}
 for name in ("config.yaml", ".env"):
     out[name] = (base / name).read_text(encoding="utf-8")
 print(json.dumps(out))
+"""
+
+
+RELOAD_SCRIPT = r"""
+import json, sys
+sys.path.insert(0, "/opt/hermes")
+from pathlib import Path
+from gateway.control_socket import request_serve_profile_hot, request_unserve_profile
+home = Path("/opt/data")
+name = sys.argv[1]
+unserved = request_unserve_profile(home, name)
+served = request_serve_profile_hot(home, name)
+print(json.dumps({"unserve": unserved, "serve": served}))
+"""
+
+CONFIG_SCRIPT = r"""
+import json, os, sys
+sys.path.insert(0, "/opt/hermes")
+from pathlib import Path
+from hermes_cli.config import load_config  # type: ignore
+home = Path("/opt/data/profiles") / sys.argv[1]
+os.environ["HERMES_HOME"] = str(home)
+print(json.dumps(load_config() or {}))
 """
 
 
@@ -236,7 +265,7 @@ def pool_container(home: Path) -> str:
 
 def read_profile(container: str, assistant_id: str) -> dict:
     profile_dir = f"/opt/data/profiles/{assistant_id}"
-    raw = docker("exec", container, "python", "-c", READ_SCRIPT, profile_dir, timeout=30)
+    raw = docker("exec", "-u", "10000", container, "python3", "-c", READ_SCRIPT, profile_dir, timeout=30)
     try:
         return json.loads(raw)
     except ValueError:
@@ -253,39 +282,51 @@ def write_profile(container: str, assistant_id: str, config: str, env: str, *, s
             "backup": backup,
         }
     ).encode()
-    docker("exec", "-i", "-u", "0", container, "python", "-c", WRITE_SCRIPT,
+    # 注意：容器里的 ``python`` 是 Hermes 的引导包装（会读 HERMES_* 并自行启动），
+    # 在这里会直接失败；``python3`` 才是真正解释器。写入以 profile 属主（10000）
+    # 身份执行，保证文件 ownership 不被 root 改动。
+    docker("exec", "-i", "-u", "10000", container, "python3", "-c", WRITE_SCRIPT,
            timeout=45, payload=payload)
 
 
-def rescan(container: str) -> None:
-    script = (
-        "import sys; sys.path.insert(0, '/opt/hermes'); "
-        "from pathlib import Path; "
-        "from gateway.control_socket import rescan_gateway_profiles; "
-        "sys.exit(0 if rescan_gateway_profiles(Path('/opt/data')) else 1)"
-    )
+def reload_profile(container: str, assistant_id: str) -> dict:
+    """Hot-reload exactly one profile through the multiplexer's control socket.
+
+    ``rescan_gateway_profiles`` only hot-serves **newly created** profiles (its
+    answer for an existing one is ``rescanned: []``), so it cannot apply a config
+    change. ``unserve-profile`` + ``serve-profile`` tears down and re-serves that
+    one profile, which makes the multiplexer reload its ``config.yaml`` from disk.
+    The rest of the pool keeps running untouched.
+
+    Runs as root: the control socket and the multiplexer are rooted.
+    """
+    raw = docker("exec", container, "python3", "-c", RELOAD_SCRIPT, assistant_id, timeout=45)
     try:
-        docker("exec", container, "python", "-c", script, timeout=45)
-    except SwapError:
-        # Old gateway without the control verb: reloading without a container
-        # restart is impossible, so fail loud instead of disturbing the pool.
-        raise SwapError("gateway_rescan_unsupported") from None
+        answer = json.loads(raw.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise SwapError("gateway_reload_malformed") from None
+    if (answer.get("unserve") or {}).get("unserved") != assistant_id:
+        raise SwapError("gateway_reload_unserved_not_confirmed")
+    if (answer.get("serve") or {}).get("served") != assistant_id:
+        raise SwapError("gateway_reload_serve_not_confirmed")
+    return answer
 
 
-def wait_served(container: str, assistant_id: str, *, timeout=90) -> None:
-    """Wait until the gateway serves the reloaded profile again.
+def wait_ready(container: str, assistant_id: str, *, timeout=90) -> None:
+    """Wait for the profile to be served again **and** its platform reconnected.
 
-    Only ``served`` is required: the switch changes the **model**, and the real
-    completion below is what proves it works. Requiring the Feishu link to be
-    re-established too would turn a cosmetic reconnect delay into a rollback of
-    an otherwise correct switch.
+    ``updated_at`` moving is not required for the gate itself, but ``connected``
+    after an unserved gap is: a profile that never reconnects did not come back.
     """
     deadline = time.monotonic() + timeout
+    platform_key = f"{assistant_id}:feishu"
     while True:
         try:
             raw = docker("exec", container, "cat", "/opt/data/gateway_state.json", timeout=10)
             state = json.loads(raw)
-            if assistant_id in (state.get("served_profiles") or []):
+            served = assistant_id in (state.get("served_profiles") or [])
+            platform = (state.get("platforms") or {}).get(platform_key) or {}
+            if served and platform.get("state") == "connected":
                 return
         except (SwapError, ValueError):
             pass
@@ -294,17 +335,32 @@ def wait_served(container: str, assistant_id: str, *, timeout=90) -> None:
         time.sleep(2)
 
 
-def verify_model(container: str, assistant_id: str, *, timeout=120) -> None:
-    """One real completion through the running gateway (proves the key works).
+def verify_config(container: str, assistant_id: str, *, model_id: str, hermes_provider: str) -> None:
+    """Prove Hermes accepts the new file and resolves the expected model.
 
-    ``-z`` is the global one-shot prompt option; ``--max-turns`` only exists on
-    the ``chat`` subcommand, so passing both would be rejected.
+    A real completion cannot be used here: the CLI's one-shot path answers
+    "Gateway starting: deadline" for any profile served by the multiplexer (it
+    waits for a gateway of its own; verified 2026-12-09 even on a healthy
+    profile). Model validity is already proven before the write by a real
+    provider call; this step proves the reloaded profile parses the model block
+    we just wrote.
     """
-    command = (
-        f"HERMES_HOME=/opt/data HOME=/opt/data/profiles/{assistant_id} "
-        f"timeout {timeout} /opt/hermes/.venv/bin/hermes -p {assistant_id} -z 'ping'"
+    raw = docker(
+        "exec", "-u", "10000", container, "python3", "-c", CONFIG_SCRIPT, assistant_id,
+        timeout=60,
     )
-    docker("exec", "-u", "10000", container, "sh", "-c", command, timeout=timeout + 20)
+    try:
+        config = json.loads(raw.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise SwapError("config_read_failed") from None
+    model = config.get("model") if isinstance(config, dict) else None
+    if not isinstance(model, dict):
+        raise SwapError("config_model_missing")
+    if model.get("default") != model_id:
+        raise SwapError("config_model_not_applied")
+    if model.get("provider") != hermes_provider:
+        raise SwapError("config_provider_not_applied")
+
 
 
 def switch(
@@ -333,10 +389,13 @@ def switch(
     suffix = ".bak-model-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     write_profile(container, assistant_id, new_config, new_env, suffix=suffix, backup=True)
     try:
-        rescan(container)
-        wait_served(container, assistant_id)
+        reload_profile(container, assistant_id)
+        wait_ready(container, assistant_id)
         if verify:
-            verify_model(container, assistant_id)
+            verify_config(
+                container, assistant_id,
+                model_id=model_id, hermes_provider=hermes_provider,
+            )
     except Exception:
         # Put the old bytes back; a broken profile is worse than a rejected switch.
         write_profile(
@@ -344,7 +403,7 @@ def switch(
             suffix=suffix, backup=False,
         )
         try:
-            rescan(container)
+            reload_profile(container, assistant_id)
         except Exception:  # noqa: BLE001 - already rolling back
             pass
         raise

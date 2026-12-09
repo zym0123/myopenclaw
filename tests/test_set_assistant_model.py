@@ -208,22 +208,22 @@ class TestSwitchOrchestration:
                 state["config"], state["env"] = config, env
 
         monkeypatch.setattr(mod, "write_profile", write_profile)
-        monkeypatch.setattr(mod, "rescan", lambda container: state.__setitem__(
+        monkeypatch.setattr(mod, "reload_profile", lambda container, aid: state.__setitem__(
             "rescans", state["rescans"] + 1
-        ))
+        ) or {"unserve": {"unserved": aid}, "serve": {"served": aid}})
 
-        def wait_served(container, aid, *, timeout=90):
+        def wait_ready(container, aid, *, timeout=90):
             if serve_error:
                 raise serve_error
 
-        monkeypatch.setattr(mod, "wait_served", wait_served)
+        monkeypatch.setattr(mod, "wait_ready", wait_ready)
 
-        def verify_model(container, aid, *, timeout=120):
+        def verify_config(container, aid, *, model_id, hermes_provider):
             state["verified"] += 1
             if verify_error:
                 raise verify_error
 
-        monkeypatch.setattr(mod, "verify_model", verify_model)
+        monkeypatch.setattr(mod, "verify_config", verify_config)
         return state
 
     def test_success_path(self, monkeypatch, tmp_path, mod):
