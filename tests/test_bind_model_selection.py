@@ -90,6 +90,16 @@ def test_materialize_profile_writes_the_chosen_model(tmp_path, bind_agent):
     assert "provider: alibaba-cn" in block
 
 
+def test_model_env_reads_the_aliyun_key(bind_agent, tmp_path):
+    """DASHSCOPE_API_KEY must survive load_model_env, otherwise an Aliyun-only
+    account is rejected as if it had no key at all."""
+    env = tmp_path / "model.env"
+    env.write_text("DASHSCOPE_API_KEY=sk-ws-a.b.c\nGLM_API_KEY=\n", encoding="utf-8")
+    loaded = bind_agent.load_model_env(env)
+    assert loaded["DASHSCOPE_API_KEY"] == "sk-ws-a.b.c"
+    assert loaded["DEEPSEEK_API_KEY"] == ""
+
+
 def test_node_script_forwards_the_model_payload():
     """console 把 model 放进 job JSON，node 必须转交给 binder 的 stdin。"""
     source = (REPO_ROOT / "scripts" / "feishu_register_app.mjs").read_text(encoding="utf-8")

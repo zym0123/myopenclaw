@@ -593,7 +593,7 @@ def serve(host: str = LOOPBACK_HOST, port: int = 8766) -> None:
         server.server_close()
 
 
-MODEL_ENV_KEYS = ("DEEPSEEK_API_KEY", "GLM_API_KEY")
+MODEL_ENV_KEYS = ("DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY", "GLM_API_KEY")
 
 
 def load_model_env(path: Path) -> dict[str, str]:
@@ -603,7 +603,8 @@ def load_model_env(path: Path) -> dict[str, str]:
         path: Repository ``.env`` or a test fixture. Other keys are ignored.
 
     Returns:
-        ``DEEPSEEK_API_KEY`` and ``GLM_API_KEY``. Missing keys are empty strings.
+        One entry per key in :data:`MODEL_ENV_KEYS` (DeepSeek / Aliyun / GLM).
+        Missing keys are empty strings.
     """
     found = {key: "" for key in MODEL_ENV_KEYS}
     if not path.is_file():
