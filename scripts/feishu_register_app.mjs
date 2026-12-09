@@ -573,7 +573,9 @@ function applyCredential(request) {
       "--create-pool-home",
     ],
     {
-      input: JSON.stringify(request.credential),
+      input: JSON.stringify(
+        request.model ? { ...request.credential, model: request.model } : request.credential,
+      ),
       timeout: request.timeout,
       ...(request.guardFd ? { stdio: ["pipe", "pipe", "pipe", request.guardFd] } : {}),
     },
@@ -837,6 +839,7 @@ async function managedScan({ isolated = false } = {}) {
         client_id: result.client_id, client_secret: result.client_secret,
         open_id: scanner.open_id, tenant_brand: "feishu",
       },
+      model: job.model,
     });
     if (!record.created || launchRemaining() <= 0) throw new Error("launch_rejected");
     // 池：一个 owner 一个容器，profile 名就是助手 id（creation_id 前 8 位）
@@ -938,6 +941,7 @@ if (process.argv.includes("--managed-protocol-version")) {
       profileId: argValue("--profile-id"),
       dryRun: process.argv.includes("--dry-run"),
       credential,
+      model: credential.model,
     });
     process.stdout.write(`${JSON.stringify(record)}\n`);
   } catch (error) {

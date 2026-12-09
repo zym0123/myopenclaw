@@ -38,9 +38,9 @@ PROFILE_CONFIG = """\
 # 升级 base 镜像时要跟着调（`hermes config get _config_version`）。
 _config_version: 52
 model:
-  default: deepseek-flash
-  provider: deepseek
-  base_url: https://api.deepseek.com
+  default: {id}
+  provider: {hermes_provider}
+  base_url: {base_url}
 fallback_providers:
   - zai
 fallback_model:
@@ -60,6 +60,14 @@ memory:
   # builtin = 记忆只落在本 profile 的数据目录，不进 TDAI 共享记忆。
   provider: builtin
 """
+
+# The model block defaults. Callers may override it through the stdin payload
+# (``{"model": {...}}``) — that is how the console renders a per-assistant model.
+DEFAULT_MODEL = {
+    "id": "deepseek-flash",
+    "hermes_provider": "deepseek",
+    "base_url": "https://api.deepseek.com",
+}
 
 
 class BindError(Exception):
@@ -274,6 +282,35 @@ def _share_pool_home(home: Path) -> None:
     )
 
 
+# Hermes provider name → the env variable its client reads. A profile created for
+# Aliyun therefore needs DASHSCOPE_API_KEY, not DEEPSEEK_API_KEY.
+MODEL_KEY_ENV = {
+    "deepseek": "DEEPSEEK_API_KEY",
+    "alibaba-cn": "DASHSCOPE_API_KEY",
+}
+
+
+def _required_key_env(model: Mapping[str, str] | None) -> str:
+    hermes_provider = (model or {}).get("hermes_provider") or DEFAULT_MODEL["hermes_provider"]
+    return MODEL_KEY_ENV.get(str(hermes_provider), "DEEPSEEK_API_KEY")
+
+
+def _profile_config(model: Mapping[str, str] | None = None) -> str:
+    """Render ``config.yaml``, with the model block from the launch payload.
+
+    ``provider`` here is Hermes' name (``deepseek`` / ``alibaba-cn``), which is
+    not the console's provider id (``deepseek`` / ``aliyun``); the console maps
+    between them before hand-off.
+    """
+    chosen = dict(DEFAULT_MODEL)
+    if model:
+        for key in ("id", "hermes_provider", "base_url"):
+            value = model.get(key)
+            if isinstance(value, str) and value.strip():
+                chosen[key] = value.strip()
+    return PROFILE_CONFIG.format(**chosen)
+
+
 def materialize_profile(
     home: Path,
     credential: Credential,
@@ -282,6 +319,7 @@ def materialize_profile(
     profile_id: str,
     create_home: bool = False,
     owner_id: str | None = None,
+    model: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
     """Add one assistant as a profile of a shared (pool) home — layout C.
 
@@ -316,8 +354,11 @@ def materialize_profile(
         raise BindError("open_id is required; refusing to start a pairing-mode gateway")
     profile = pool_profile_dir(home, profile_id)
     provider_env = os.environ if model_env is None else model_env
-    if not str(provider_env.get("DEEPSEEK_API_KEY", "")).strip():
-        raise BindError("DEEPSEEK_API_KEY is required to create an agent; set it in the repo .env")
+    key_env = _required_key_env(model)
+    if not str(provider_env.get(key_env, "")).strip():
+        raise BindError(
+            f"{key_env} is required to create an agent; set it in the repo .env"
+        )
     if create_home:
         home.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not home.is_dir():
@@ -340,7 +381,7 @@ def materialize_profile(
         staging.mkdir(parents=True, mode=0o700)
         try:
             config = staging / "config.yaml"
-            config.write_text(PROFILE_CONFIG, encoding="utf-8")
+            config.write_text(_profile_config(model), encoding="utf-8")
             _install_voice_capability(config)
             env_path = staging / ".env"
             env_lines = _set_env_line(
@@ -668,6 +709,7 @@ def main(argv: list[str] | None = None) -> int:
                 profile_id=args.profile_id,
                 create_home=args.create_pool_home,
                 owner_id=args.owner_id,
+                model=payload.get("model") if isinstance(payload.get("model"), dict) else None,
             )
             json.dump(record, sys.stdout)
             sys.stdout.write("\n")
